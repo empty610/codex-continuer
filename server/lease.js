@@ -1,9 +1,36 @@
 import { MessageError, message as textMessage } from '../public/message.js';
-import { writeFileSync, readFileSync, unlinkSync, mkdirSync, realpathSync, existsSync } from 'node:fs';
+import { writeFileSync, readFileSync, unlinkSync, mkdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import { alive } from './health.js';
+
+const leaseIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+// Only called while holding the directory's exclusive OS handle.
+function checkPreviousLease(file) {
+  let previous;
+  try { previous = JSON.parse(readFileSync(file, 'utf8')); }
+  catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw new MessageError(textMessage("error.lease_corrupt"));
+  }
+  if (!Number.isSafeInteger(previous?.pid) || previous.pid <= 0 || previous.pid > 0x7fffffff) {
+    throw new MessageError(textMessage("error.lease_corrupt"));
+  }
+  // Pre-pipe services wrote only a PID and optionally a timestamp. Keep
+  // respecting those owners even when the process probe returns EPERM.
+  if (!Object.hasOwn(previous, 'leaseId')) {
+    if (alive(previous.pid)) throw new MessageError(textMessage("error.lease_conflict"));
+    return;
+  }
+  // A valid leaseId was written under this same pipe. Acquiring it proves
+  // the old lease ended, even if its PID is now reused or inaccessible.
+  if (typeof previous.leaseId !== 'string' || !leaseIdPattern.test(previous.leaseId)
+    || !Number.isSafeInteger(previous.startedAt) || previous.startedAt <= 0) {
+    throw new MessageError(textMessage("error.lease_corrupt"));
+  }
+}
 
 export async function acquireLease(directory, name) {
   mkdirSync(directory, { recursive: true });
@@ -22,12 +49,7 @@ export async function acquireLease(directory, name) {
   });
   const file = join(canonical, `${name}.lock`), leaseId = randomUUID();
   try {
-    // Respect a running pre-upgrade service that does not own the pipe yet.
-    if (existsSync(file)) {
-      let previous;
-      try { previous = JSON.parse(readFileSync(file, 'utf8')); } catch { throw new MessageError(textMessage("error.lease_corrupt")); }
-      if (!Number.isInteger(previous.pid) || alive(previous.pid)) throw new MessageError(textMessage("error.lease_conflict"));
-    }
+    checkPreviousLease(file);
     writeFileSync(file, JSON.stringify({ pid: process.pid, leaseId, startedAt: Date.now() }), { mode: 0o600 });
   } catch (error) { await new Promise(resolve => guard.close(resolve)); throw error; }
   guard.unref();

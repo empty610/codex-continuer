@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, writeFileSync, realpathSync, rmSync } from '
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fork } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Manager } from '../server/manager.js';
@@ -100,6 +101,48 @@ test('leases respect legacy live owners and Windows path aliases', async t => {
   writeFileSync(file, JSON.stringify({ pid: 2147483647 }));
   const release = await acquireLease(directory, 'service');
   await assert.rejects(acquireLease(process.platform === 'win32' ? directory.toUpperCase() : directory, 'service'), /已有服务/);
+  await release();
+});
+
+test('a recycled PID cannot block recovery of an abandoned pipe lease', async t => {
+  const directory = temporary(t), file = join(directory, 'service.lock');
+  const old = { pid: process.pid, leaseId: randomUUID(), startedAt: Date.now() - 60000 };
+  writeFileSync(file, JSON.stringify(old));
+  const release = await acquireLease(directory, 'service');
+  try {
+    const current = JSON.parse(readFileSync(file, 'utf8'));
+    assert.notEqual(current.leaseId, old.leaseId);
+    await assert.rejects(acquireLease(directory, 'service'), /已有服务/);
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), current);
+  } finally { await release(); }
+});
+
+test('EPERM on a stale PID blocks legacy owners only, not abandoned pipe leases', async t => {
+  const directory = temporary(t), file = join(directory, 'service.lock');
+  const legacy = { pid: 1234, startedAt: Date.now() - 60000 };
+  t.mock.method(process, 'kill', (pid, signal) => {
+    assert.equal(pid, legacy.pid); assert.equal(signal, 0);
+    throw Object.assign(new Error('Access denied'), { code: 'EPERM' });
+  });
+  writeFileSync(file, JSON.stringify(legacy));
+  await assert.rejects(acquireLease(directory, 'service'), /已有服务/);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), legacy);
+  writeFileSync(file, JSON.stringify({ ...legacy, leaseId: randomUUID() }));
+  const release = await acquireLease(directory, 'service');
+  await release();
+});
+
+test('damaged lease records are preserved and do not leave the pipe locked', async t => {
+  const directory = temporary(t), file = join(directory, 'service.lock');
+  const old = { pid: 2147483647, leaseId: randomUUID(), startedAt: Date.now() };
+  for (const value of ['{', 'null', JSON.stringify({ ...old, pid: 0 }),
+    JSON.stringify({ ...old, leaseId: 'invalid' }), JSON.stringify({ ...old, startedAt: null })]) {
+    writeFileSync(file, value);
+    await assert.rejects(acquireLease(directory, 'service'), /服务锁损坏/);
+    assert.equal(readFileSync(file, 'utf8'), value);
+  }
+  writeFileSync(file, JSON.stringify(old));
+  const release = await acquireLease(directory, 'service');
   await release();
 });
 
